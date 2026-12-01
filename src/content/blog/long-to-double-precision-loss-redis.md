@@ -272,12 +272,22 @@ println(s"Difference in Doubles: ${doubleB - doubleA}") // Difference in Doubles
 
 In the example above, the `Long` values differ by only 1. But the difference between the values converted with `longBitsToDouble` is extremely small, almost zero. Because of this, **rank-based queries** like "give me ranks 1 through 30" (`ZRANGE`) might work well. But **score-based range queries** like "give me users with scores between 100 and 300" (`ZRANGEBYSCORE`) are different. They will likely behave in unexpected ways or fail to give the results you want. But if your system does not use score-based range queries, this approach could be an effective solution. It could be worth considering. Of course, you could also handle this at the application level. There, you could reinterpret (`longBitsToDouble`) both `100` and `300` as doubles. Then you could query for scores within that reinterpreted double range.
 
+### Idea 4: Integer Scores in the Sorted Set (The Root Fix)
+
+All the ideas above work around the `Double` score. I think the root fix is different. The Sorted Set itself should be able to store scores as 64-bit integers. Then a combined score like `1009651914519660511` would be stored exactly, with no encoding tricks.
+
+The problem is also bigger than a wrong value on the screen. Different 64-bit integers can round to the same `Double`. Then their order is lost, and the Sorted Set sorts them by member name instead. At this size, the gap between two neighboring `Double` values is also larger than 1. So adding 1 with `ZINCRBY` may not change the score at all.
+
+So I filed a feature request in Valkey, the open-source fork of Redis: [valkey-io/valkey#4693](https://github.com/valkey-io/valkey/issues/4693). It proposes an optional `int64` score mode for Sorted Sets. For example, `ZADD key INT64 <score> <member>` would put a key in this mode. The scores in that key are then stored as exact integers, and `ZINCRBY` uses exact integer math. Mixing `int64` and `Double` scores in one key is rejected.
+
+A maintainer reacted positively to the issue, so I think the project may be open to this direction. The issue is still open and waiting for a final decision. As a first step, I opened a draft PR and am working on it: [valkey-io/valkey#4820](https://github.com/valkey-io/valkey/pull/4820). It adds `int64` score support to the ordered index inside Sorted Sets. Nothing changes for users yet. The next step is to connect it to commands such as `ZADD` and `ZINCRBY`.
+
 ## Conclusion
 
 This issue with our Redis ranking system reminded me how important it is to understand the differences between basic numeric types like `Long` and `Double`. In particular, we need to know the precision limits of IEEE 754 floating-point numbers. Both types use 64 bits, but they represent data differently inside. These differences can cause unexpected data loss when handling large integers.
 
 For now, we have handled the urgent problem. We talked with the design team to adjust the maximum `dealtDamage` value. This was the fastest and safest way to solve the problem without system changes.
 
-However, new requirements could come at any time. They could bring even larger numbers, or a third sorting criterion besides `dealtDamage` and `battleTimeMillis`. If that happens, I plan to carefully evaluate the options again and apply the best solution. I will base it on the technical ideas above, such as **'Lexicographical Sorting'** or **'Porting Long's Bit Pattern to Double'**.
+However, new requirements could come at any time. They could bring even larger numbers, or a third sorting criterion besides `dealtDamage` and `battleTimeMillis`. If that happens, I plan to carefully evaluate the options again and apply the best solution. I will base it on the technical ideas above, such as **'Lexicographical Sorting'** or **'Porting Long's Bit Pattern to Double'**. In the long run, I hope the Sorted Set will support integer scores directly. Then these workarounds will no longer be needed.
 
 I hope this article helps other developers who have dealt with similar `Double` precision issues. I also hope it helps those who have had problems with large scores in Redis ranking systems. If you have other effective solutions or experiences, please share them in the comments.

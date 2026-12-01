@@ -253,6 +253,81 @@ kryo.setMaxDepth(100)
 
 After we deployed to production, the intermittent `ClassCastException` disappeared completely. The max depth error never occurred in production, not even once. This supported our conclusion that our domain had no circular references.
 
+## Reporting the Bug to Kryo
+
+The fix above removed the problem from our service. But the root cause is in Kryo itself, not in Scala. Any serializer that returns `null` with reference tracking on can trigger it. So we reported it to Kryo: [EsotericSoftware/kryo#1564](https://github.com/EsotericSoftware/kryo/issues/1564).
+
+### A Repro Without Scala
+
+We removed Scala from the repro so that the maintainers can check it easily. A plain Java singleton, `Placeholder`, plays the role of the `lazy val` sentinel. Like ours, its serializer writes nothing and returns `null` when reading. The same singleton goes into two fields. One is a field of `Inner`, and the other is a field of `Outer`.
+
+```java
+static final class Placeholder {
+    static final Placeholder INSTANCE = new Placeholder();
+}
+
+static class PlaceholderSerializer extends Serializer<Placeholder> {
+    public void write (Kryo kryo, Output output, Placeholder object) {
+    }
+
+    public Placeholder read (Kryo kryo, Input input, Class<? extends Placeholder> type) {
+        return null;
+    }
+}
+
+public static class Inner {
+    public Object value;
+}
+
+public static class Outer {
+    public Inner inner; // Fields are sorted by name, so this is read before value.
+    public Object value;
+}
+
+Kryo kryo = new Kryo();
+kryo.setReferences(true);
+kryo.register(Outer.class);
+kryo.register(Inner.class);
+kryo.register(Placeholder.class, new PlaceholderSerializer());
+
+Outer outer = new Outer();
+outer.inner = new Inner();
+outer.inner.value = Placeholder.INSTANCE;
+outer.value = Placeholder.INSTANCE; // Written as a reference to the first occurrence.
+
+Output output = new Output(512, -1);
+kryo.writeObject(output, outer);
+Outer read = kryo.readObject(new Input(output.toBytes()), Outer.class);
+System.out.println(read.inner.value); // null
+System.out.println(read.value); // Outer$Inner@..., expected null
+```
+
+The first `Placeholder` is read as `null`, as expected. But its reference ID stays on the pending stack. When `Inner` finishes, the stack looks unchanged. So Kryo's fallback calls `reference(inner)` again and gives that ID to `Inner`. As a result, `read.value` is a back-reference to the first `Placeholder`, but it gets `Inner` instead of `null`. If code later casts this value to its expected type, it throws a `ClassCastException`. This is exactly what happened in our `lazy val` accessor. The bug shows up in Kryo `4.0.2`, `5.7.1`, and the current `master`.
+
+### The Proposed Fix
+
+We also proposed a fix in a PR: [EsotericSoftware/kryo#1565](https://github.com/EsotericSoftware/kryo/pull/1565). If a serializer returns `null` without calling `reference()`, Kryo now removes that ID from the pending stack.
+
+```java
+// Kryo.java (#1565): replaces "if (stackSize == readReferenceIds.size) reference(object);"
+private void referenceIfNeeded (int stackSize, Object object) {
+    if (stackSize != readReferenceIds.size) return;
+    if (object != null)
+        reference(object);
+    else {
+        // The serializer returned null. Remove the ID so it is not consumed by an enclosing object, which would then be
+        // referenced by the wrong ID. Back references to the ID resolve to null, the same as without references.
+        readReferenceIds.pop();
+    }
+}
+```
+
+The slot itself stays reserved and holds `null`. So the reader and the writer still issue the same IDs, and a back-reference to that ID gets `null`. This is the same result as with reference tracking off.
+
+The stale ID also caused a second problem, and the PR fixes it too. Some enclosing serializers do not call `reference()` themselves and rely on the fallback. For them, the stack size no longer matches, so the fallback never runs. The enclosing object is then never registered in the reference table. Any back-reference to it gets `null`.
+
+At the time of writing, the issue and the PR are still open. Once the fix is released, a serializer can safely return `null` even with reference tracking on.
+
 ## Conclusion
 
 Here is what we learned from tracking down this mysterious `ClassCastException` in production:
