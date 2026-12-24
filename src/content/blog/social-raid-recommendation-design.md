@@ -9,7 +9,7 @@ tags: ['kafka', 'cqrs', 'actor model', 'system design']
 
 A mobile game I worked on had a feature called the social raid. One player opens a raid, and other players join it to fight the boss together (I call the player who opened it the raid owner). A player can ask the server for raids worth joining. Then the player picks a raid from the recommended list and joins it.
 
-In this post, I first explain how the game server is built. Then I show why recommendation was hard in that structure. After that, I explain the recommendation pool I built from Kafka events, and how I set a different consistency level for each read path.
+In this post, I first explain how the game server is built. Then I show why recommendation was hard in that structure. After that, I explain the recommendation pool I built from Kafka events, and why each pod keeps it as a local cache. Last, I explain how I set a different consistency level for each read path.
 
 The numbers in this post are example values for explanation. This includes the number of rows read first at startup, how far back Kafka is rewound, the level bands, the time range for recommendations, and the cleanup intervals.
 
@@ -117,6 +117,37 @@ Which raids to show and how many is a game design decision. I describe it here o
 
 Before, we had to scan the whole table on each request. Now we pick 30 raids from memory and check only those 30 in the database.
 
+## Why the Recommender Is a Local Cache
+
+The Recommender is a cache of the raid table. Each pod keeps its own copy in memory. In this section, I explain why it had to be a cache. Then I explain why each pod has its own copy instead of sharing one cache.
+
+### One Recommendation Query Is Too Expensive
+
+Without a cache, each request would run the pick logic above in the database. That is not one simple query.
+
+- **It needs two different orders.** Index A orders raids by update time in each level band. Index B orders raids by free slots for each end time. To serve both from the database, the table needs two secondary indexes. Then each request needs one scan per level band, and one more for the end time window.
+- **It reads far more rows than it returns.** The pick takes recent raids from each band and shuffles them. It also drops raids the player already joined or owns. So each scan reads many more than 30 rows, and most of them are thrown away.
+- **The indexed values change on every join.** Free slots and update time change each time someone joins. So every join would also rewrite index entries in the database that the game logic uses. The update time index is worse. New values always go to the end of the index, so these writes all land on the same range. In CockroachDB, a key like this makes a hot range.
+- **The result cannot be cached.** Each player has joined different raids, and the result is shuffled. So each player gets a different list. We cannot save one result and give it to the next player.
+
+Players open this list often. Running this many scans for every request on the game logic's database costs too much. So I kept the candidates in memory and updated them with events. A request reads only memory, and then checks 30 rows by key.
+
+### Why Not a Shared Cache like Redis
+
+The next question was where to keep the cache. A shared cache like Redis, read by all pods, was one option. I chose a local cache in each pod instead.
+
+The pick logic is more than one lookup. It scans recent raids in each level band, mixes them with raids that end soon, and drops raids the player already joined. In memory, all of this ends in one function call, with no network. In Redis, there are two choices. One is to make several round trips per request: one per band, one for the end time window, and more to fill a short side. The other is to move the whole logic into a Lua script, so it runs in one call. Redis would also add one more dependency on the request path.
+
+Lua has another problem. The game design team can ask for many kinds of changes to the pool. They may want to change the level bands or the ratio between the two indexes, or add a new rule. In Scala, these rules live in the same code base as the rest of the server. They are easy to write, test, and review there. In a Lua script inside Redis, it is much harder to respond to these requests quickly.
+
+### Duplicated Data in Every Pod Is Small Enough
+
+A local cache means every pod holds the same data. This duplication can look like a problem. So I estimated the size with generous numbers. Assume 1,000,000 raids are open for recommendation at once. Also assume each row of `recommendable_social_raids` is 500 bytes. Then each pod needs about 500MB. Each server had at least 128GB of memory, so this is less than 1% of it.
+
+### Pods May Recommend Slightly Different Raids
+
+Each pod updates its own copy from events. So at the same moment, two pods can be a little different. Two players with the same conditions can get different lists. This is not a problem here. The recommendation never promised the same list for the same conditions, and the list is shuffled anyway. What must be correct is the join. As I explain in the next section, the owner's actor checks the join.
+
 ## Consistency: Different for Each Path
 
 At first, I tried to set one accuracy level for the whole system. Keeping the in-memory index always exact costs a lot. Keeping it light means some wrong recommendations go out.
@@ -156,11 +187,7 @@ I listed the cases where the in-memory index can be wrong ahead of time.
 
 ## Costs and What I Would Improve
 
-This structure has costs too.
-
-- Every pod holds the same index in memory, and every pod consumes every event. When the number of pods grows, the consuming cost grows with it.
-- Each pod may show a slightly different list. I decided this is fine for recommendations.
-- I did not use a shared store like Redis. Recommendation scans ranges and shuffles results. In Redis, that means more round trips per request and one more dependency on the request path.
+This structure has costs too. Every pod holds the same index in memory, and every pod consumes every event. When the number of pods grows, the consuming cost grows with it.
 
 What I would improve: I did not track the size of the in-memory index as a metric, and I did not set an upper limit. The amount in memory never exceeds the number of ongoing raids, and ended raids are removed regularly. But I had no way to see in numbers what happens when more raids open than expected. If I built it again, I would export the index size as a metric and set a limit.
 
