@@ -117,7 +117,7 @@ Which raids to show and how many is a game design decision. I describe it here o
 
 Before, we had to scan the whole table on each request. Now we pick 30 raids from memory and check only those 30 in the database.
 
-## Why the Recommender Is a Local Cache
+## Design: Why the Recommender Is a Local Cache
 
 The Recommender is a cache of the raid table. Each pod keeps its own copy in memory. In this section, I explain why it had to be a cache. Then I explain why each pod has its own copy instead of sharing one cache.
 
