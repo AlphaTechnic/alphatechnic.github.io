@@ -1,5 +1,8 @@
 ---
 import type { MarkdownHeading } from 'astro'
+import TableOfContentsItems, {
+	type TocNode,
+} from './TableOfContentsItems.astro'
 
 interface Props {
 	headings: MarkdownHeading[]
@@ -7,51 +10,288 @@ interface Props {
 
 const { headings } = Astro.props
 
-// Group headings: h2 as top-level, h3 as nested under previous h2
-interface TOCHeading extends MarkdownHeading {
-	children: MarkdownHeading[]
-}
-const toc: TOCHeading[] = []
-let lastH2: TOCHeading | null = null
-for (const heading of headings) {
-	if (heading.depth === 2) {
-		lastH2 = { ...heading, children: [] }
-		toc.push(lastH2)
-	} else if (heading.depth === 3 && lastH2) {
-		lastH2.children.push(heading)
+// Nest h3 under the previous h2 and h4 under the previous h3.
+const toc: TocNode[] = []
+const stack: TocNode[] = []
+for (const { depth, slug, text } of headings) {
+	if (depth < 2 || depth > 4) {
+		continue
 	}
+	const node: TocNode = { depth, slug, text, children: [] }
+	while (stack.length > 0 && stack[stack.length - 1].depth >= depth) {
+		stack.pop()
+	}
+	const parent = stack[stack.length - 1]
+	if (parent) {
+		parent.children.push(node)
+	} else {
+		toc.push(node)
+	}
+	stack.push(node)
 }
 ---
 
 {
 	toc.length > 0 ? (
-		<nav class="py-12 rounded">
-			<h2 class="text-2xl mr-2 pb-1 mb-3 font-bold">On This Page</h2>
-			<ul class="space-y-3">
-				{toc.map((h2) => (
-					<li>
-						<a class="hover:underline underline-offset-4" href={`#${h2.slug}`}>
-							{h2.text}
-						</a>
-						{h2.children.length > 0 && (
-							<ul class="ml-4 mt-2 space-y-2 border-l border-gray-300 dark:border-gray-700 pl-4">
-								{h2.children.map((h3) => (
-									<li>
-										<a
-											class="hover:underline underline-offset-4 text-sm opacity-80"
-											href={`#${h3.slug}`}
-										>
-											{h3.text}
-										</a>
-									</li>
-								))}
-							</ul>
-						)}
-					</li>
-				))}
-			</ul>
-		</nav>
+		<>
+			<nav
+				class="toc py-12 max-h-[calc(100vh-7rem)] overflow-y-auto"
+				aria-label="On this page"
+				data-toc
+			>
+				<h2 class="text-2xl mr-2 pb-1 mb-3 font-bold">On This Page</h2>
+				<ul class="space-y-3">
+					<TableOfContentsItems items={toc} />
+				</ul>
+			</nav>
+			<script is:inline>
+				document.querySelector('[data-toc]')?.classList.add('toc-js')
+			</script>
+		</>
 	) : (
 		<div />
 	)
 }
+
+<style is:global>
+	.toc {
+		overscroll-behavior: contain;
+		scrollbar-width: thin;
+	}
+
+	.toc-toggle,
+	.toc-toggle-spacer {
+		flex: none;
+		width: 1.25rem;
+		height: 1.5rem;
+		height: 1lh;
+	}
+
+	.toc-toggle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		border-radius: 0.25rem;
+		opacity: 0.6;
+		cursor: pointer;
+	}
+
+	.toc-toggle:hover {
+		opacity: 1;
+	}
+
+	.toc-toggle svg {
+		width: 1rem;
+		height: 1rem;
+		transition: transform 0.2s ease;
+	}
+
+	[data-toc-item][data-expanded] > .toc-row > .toc-toggle svg {
+		transform: rotate(90deg);
+	}
+
+	/* Without JavaScript, every level stays open and the toggles are hidden. */
+	.toc:not(.toc-js) .toc-toggle {
+		visibility: hidden;
+	}
+
+	.toc-js .toc-children {
+		display: grid;
+		grid-template-rows: 0fr;
+	}
+
+	.toc-js [data-toc-item][data-expanded] > .toc-children {
+		grid-template-rows: 1fr;
+	}
+
+	.toc-children > ul {
+		min-height: 0;
+		overflow: hidden;
+	}
+
+	/* Hidden links must not take keyboard focus. */
+	.toc-js .toc-children > ul {
+		visibility: hidden;
+	}
+
+	.toc-js [data-toc-item][data-expanded] > .toc-children > ul {
+		visibility: visible;
+	}
+
+	.toc-ready .toc-children {
+		transition: grid-template-rows 0.2s ease;
+	}
+
+	.toc-ready .toc-children > ul {
+		transition: visibility 0s linear 0.2s;
+	}
+
+	.toc-ready [data-toc-item][data-expanded] > .toc-children > ul {
+		transition-delay: 0s;
+	}
+
+	.toc-link[aria-current] {
+		color: var(--color-primary);
+		font-weight: 600;
+	}
+
+	.dark .toc-link[aria-current] {
+		color: var(--color-primary-dark);
+	}
+
+	.toc-row:has(> .toc-link[aria-current]) {
+		opacity: 1;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.toc-ready .toc-children,
+		.toc-toggle svg {
+			transition: none;
+		}
+	}
+</style>
+
+<script>
+	function initToc() {
+		const nav = document.querySelector<HTMLElement>('[data-toc]')
+		if (!nav) {
+			return
+		}
+
+		const entries = Array.from(
+			nav.querySelectorAll<HTMLAnchorElement>('a[data-toc-link]')
+		).flatMap((link) => {
+			const heading = document.getElementById(link.dataset.tocLink ?? '')
+			const item = link.closest<HTMLElement>('[data-toc-item]')
+			return heading && item ? [{ link, heading, item }] : []
+		})
+		if (entries.length === 0) {
+			return
+		}
+		type Entry = (typeof entries)[number]
+
+		// Only these items fold. An h2 always shows its h3 list.
+		const items = Array.from(
+			nav.querySelectorAll<HTMLElement>('[data-toc-item][data-collapsible]')
+		)
+
+		const setExpanded = (item: HTMLElement, expanded: boolean) => {
+			item.toggleAttribute('data-expanded', expanded)
+			item
+				.querySelector(':scope > .toc-row > [data-toc-toggle]')
+				?.setAttribute('aria-expanded', String(expanded))
+		}
+
+		// Scroll the table of contents itself, never the page.
+		let keepVisibleTimer = 0
+		const keepVisible = (link: HTMLElement) => {
+			window.clearTimeout(keepVisibleTimer)
+			keepVisibleTimer = window.setTimeout(() => {
+				const navRect = nav.getBoundingClientRect()
+				const linkRect = link.getBoundingClientRect()
+				const margin = 48
+				if (linkRect.top < navRect.top + margin) {
+					nav.scrollBy({
+						top: linkRect.top - navRect.top - margin,
+						behavior: 'smooth',
+					})
+				} else if (linkRect.bottom > navRect.bottom - margin) {
+					nav.scrollBy({
+						top: linkRect.bottom - navRect.bottom + margin,
+						behavior: 'smooth',
+					})
+				}
+			}, 250)
+		}
+
+		// Open the active item and its parents, and fold the rest.
+		let active: Entry | null = null
+		const setActive = (next: Entry | null, force = false) => {
+			if (next === active && !force) {
+				return
+			}
+			active?.link.removeAttribute('aria-current')
+			active = next
+
+			const path = new Set<HTMLElement>()
+			let item: HTMLElement | null = next?.item ?? null
+			while (item) {
+				path.add(item)
+				item =
+					item.parentElement?.closest<HTMLElement>('[data-toc-item]') ?? null
+			}
+			for (const each of items) {
+				setExpanded(each, path.has(each))
+			}
+
+			if (next) {
+				next.link.setAttribute('aria-current', 'location')
+				keepVisible(next.link)
+			}
+		}
+
+		// The active heading is the last one in the top 30% of the screen.
+		// Before the first heading, the first entry is active.
+		const findCurrent = (): Entry => {
+			const root = document.documentElement
+			if (window.innerHeight + window.scrollY >= root.scrollHeight - 2) {
+				return entries[entries.length - 1]
+			}
+			const scrollPadding =
+				parseFloat(getComputedStyle(root).scrollPaddingTop) || 0
+			const line = Math.max(scrollPadding + 8, window.innerHeight * 0.3)
+			let current = entries[0]
+			for (const entry of entries) {
+				if (entry.heading.getBoundingClientRect().top > line) {
+					break
+				}
+				current = entry
+			}
+			return current
+		}
+
+		// After a click, keep the clicked heading active while the page scrolls to it.
+		let lockedUntil = 0
+		let frame = 0
+		const update = () => {
+			frame = 0
+			if (performance.now() < lockedUntil) {
+				return
+			}
+			setActive(findCurrent())
+		}
+		const scheduleUpdate = () => {
+			if (!frame) {
+				frame = requestAnimationFrame(update)
+			}
+		}
+		window.addEventListener('scroll', scheduleUpdate, { passive: true })
+		window.addEventListener('resize', scheduleUpdate, { passive: true })
+		window.addEventListener('scrollend', () => {
+			lockedUntil = 0
+		})
+
+		nav.addEventListener('click', (event) => {
+			const target = event.target as Element
+			const toggle = target.closest('[data-toc-toggle]')
+			if (toggle) {
+				const item = toggle.closest<HTMLElement>('[data-toc-item]')
+				if (item) {
+					setExpanded(item, !item.hasAttribute('data-expanded'))
+				}
+				return
+			}
+			const link = target.closest('a[data-toc-link]')
+			const entry = entries.find((each) => each.link === link)
+			if (entry) {
+				lockedUntil = performance.now() + 1500
+				setActive(entry, true)
+			}
+		})
+
+		setActive(findCurrent(), true)
+		requestAnimationFrame(() => nav.classList.add('toc-ready'))
+	}
+
+	initToc()
+</script>

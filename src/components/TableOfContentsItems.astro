@@ -1,0 +1,74 @@
+---
+import { Icon } from 'astro-icon/components'
+
+export interface TocNode {
+	depth: number
+	slug: string
+	text: string
+	children: TocNode[]
+}
+
+interface Props {
+	items: TocNode[]
+}
+
+const { items } = Astro.props
+
+const textClass: Record<number, string> = {
+	2: 'text-base',
+	3: 'text-sm opacity-80',
+	4: 'text-sm opacity-70',
+}
+
+// h2 always shows its h3 list. Only h3 and below fold, and only when they have children.
+const isCollapsible = (item: TocNode) =>
+	item.depth >= 3 && item.children.length > 0
+
+// Keep the text of siblings aligned when only some of them have a toggle.
+const needsSpacer = items.some(isCollapsible)
+---
+
+{
+	items.map((item) => (
+		<li data-toc-item data-collapsible={isCollapsible(item) ? '' : undefined}>
+			<div
+				class:list={['toc-row flex items-start gap-1', textClass[item.depth]]}
+			>
+				{isCollapsible(item) ? (
+					<button
+						type="button"
+						class="toc-toggle"
+						aria-expanded="true"
+						aria-controls={`toc-children-${item.slug}`}
+						aria-label={`Show or hide the subsections of ${item.text}`}
+						data-toc-toggle
+					>
+						<Icon name="mdi:chevron-right" />
+					</button>
+				) : (
+					needsSpacer && <span class="toc-toggle-spacer" aria-hidden="true" />
+				)}
+				<a
+					class="toc-link hover:underline underline-offset-4"
+					href={`#${item.slug}`}
+					data-toc-link={item.slug}
+				>
+					{item.text}
+				</a>
+			</div>
+			{item.children.length > 0 &&
+				(isCollapsible(item) ? (
+					<div class="toc-children" id={`toc-children-${item.slug}`}>
+						{/* ml-6 is the toggle (1.25rem) plus the gap (0.25rem), so the line starts under the parent's text. */}
+						<ul class="ml-6 pt-2 space-y-2 border-l border-gray-300 dark:border-gray-700 pl-3">
+							<Astro.self items={item.children} />
+						</ul>
+					</div>
+				) : (
+					<ul class="ml-1 mt-2 space-y-2 border-l border-gray-300 dark:border-gray-700 pl-3">
+						<Astro.self items={item.children} />
+					</ul>
+				))}
+		</li>
+	))
+}
